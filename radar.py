@@ -35,7 +35,7 @@ with st.sidebar:
         "COMI, EFID, TMGH, HRHO, SWDY, FWRY"
     )
     timeframe = st.selectbox("الإطار الزمني", ["15 دقيقة", "ساعة", "يومي"])
-    auto_loop = st.checkbox("🔄 تشغيل الرادار تلقائياً كل 5 دقائق")
+    auto_loop = st.checkbox("🔄 تشغيل الرادار تلقائياً كل 10 دقائق")
     run_btn = st.button("🚀 فحص وإرسال لتليجرام الآن", use_container_width=True)
 
 interval_map = {
@@ -46,6 +46,8 @@ interval_map = {
 
 # دالة إرسال رسالة على تليجرام
 def send_telegram(token, chat_id, message):
+    token = token.strip()
+    chat_id = chat_id.strip()
     if not token or not chat_id:
         return False, "بيانات تليجرام ناقصة"
     try:
@@ -60,7 +62,20 @@ def send_telegram(token, chat_id, message):
     except Exception as e:
         return False, str(e)
 
-# دالة سحب بيانات الشاشة من TradingView
+# دالة احتياطية لسحب السعر والسيولة من Yahoo Finance عند ضغط TradingView
+def get_yahoo_backup(sym):
+    try:
+        url = f"https://yahoo.com{sym}.CA?interval=1d&range=5d"
+        headers = {"User-Agent": "Mozilla/5.0"}
+        r = requests.get(url, headers=headers, timeout=10).json()
+        meta = r["chart"]["result"][0]["meta"]
+        price = meta.get("regularMarketPrice")
+        vol = meta.get("regularMarketVolume")
+        return price, vol
+    except Exception:
+        return None, None
+
+# دالة سحب بيانات الشاشة مع البديل الاحتياطي
 def get_market_data(symbols_list, selected_interval):
     results = []
     clean_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols_list if s.strip()))
@@ -89,20 +104,32 @@ def get_market_data(symbols_list, selected_interval):
                 "السيولة": f"{int(volume):,}" if volume is not None else "-",
                 "RSI": f"{rsi:.2f}" if rsi is not None else "-",
                 "الإشارة": signal,
-                "التفصيل": rec,
+                "المصدر": "TradingView",
             })
-        except Exception as e:
-            results.append({
-                "السهم": sym,
-                "السعر": "غير متاح",
-                "السيولة": "-",
-                "RSI": "-",
-                "الإشارة": "⚠️ خطأ",
-                "التفصيل": str(e),
-            })
+        except Exception:
+            # التحويل التلقائي للمصدر الاحتياطي بدون خطأ
+            y_price, y_vol = get_yahoo_backup(sym)
+            if y_price is not None:
+                results.append({
+                    "السهم": sym,
+                    "السعر": f"{y_price:.2f}",
+                    "السيولة": f"{int(y_vol):,}" if y_vol else "-",
+                    "RSI": "-",
+                    "الإشارة": "🟡 متابعة",
+                    "المصدر": "Yahoo Backup",
+                })
+            else:
+                results.append({
+                    "السهم": sym,
+                    "السعر": "غير متاح",
+                    "السيولة": "-",
+                    "RSI": "-",
+                    "الإشارة": "⚠️ خطأ",
+                    "المصدر": "تعذر السحب",
+                })
 
         if i < len(clean_symbols) - 1:
-            time.sleep(0.4)
+            time.sleep(1.2)
 
     return pd.DataFrame(results)
 
@@ -117,7 +144,8 @@ def get_egypt_news():
         try:
             encoded_q = urllib.parse.quote(q)
             url = f"{base_news}{encoded_q}&hl=ar&gl=EG&ceid=EG:ar"
-            feed = feedparser.parse(url)
+            res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            feed = feedparser.parse(res.content)
             for entry in feed.entries[:4]:
                 title = entry.get("title", "").strip()
                 link = entry.get("link", "")
@@ -131,7 +159,7 @@ def get_egypt_news():
 
 # دالة التحليل الذكي المدمج
 def analyze_with_ai(api_key, model_name, df_market, news_list):
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key.strip())
     market_text = df_market.to_string(index=False) if not df_market.empty else "لا توجد بيانات سوق."
     news_text = "\n".join(f"- {n['title']}" for n in news_list) if news_list else "لم تتوفر أخبار حالياً."
 
@@ -207,8 +235,8 @@ def run_radar():
 if run_btn or auto_loop:
     run_radar()
     if auto_loop:
-        st.caption("⏳ الرادار في وضع المراقبة التلقائية... سيعيد الفحص والإرسال بعد 5 دقائق.")
-        time.sleep(300)
+        st.caption("⏳ الرادار في وضع المراقبة التلقائية... سيعيد الفحص والإرسال بعد 10 دقائق.")
+        time.sleep(600)
         st.rerun()
 else:
     st.info("👈 افتح القائمة الجانبية، ضع مفتاح Gemini وبيانات تليجرام ثم اضغط **(فحص وإرسال لتليجرام الآن)**.")
