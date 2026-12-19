@@ -1,5 +1,6 @@
 import time
 import urllib.parse
+import requests
 import feedparser
 import pandas as pd
 import streamlit as st
@@ -7,37 +8,59 @@ from tradingview_ta import TA_Handler, Interval
 from google import genai
 
 # 1. إعدادات الصفحة والواجهة
-st.set_page_config(page_title="رادار البورصة المصرية الذكي", layout="wide")
-st.title("📡 رادار البورصة المصرية (تحليل الشاشة + الأخبار والسياسة)")
+st.set_page_config(
+    page_title="رادار البورصة المصرية الذكي",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+st.title("📡 رادار البورصة المصرية + تنبيهات تليجرام")
 
 # القائمة الجانبية للإعدادات
 with st.sidebar:
-    st.header("⚙️ إعدادات الرادار")
-    api_key = st.text_input(
-        "مفتاح Google Gemini API",
-        type="password",
-        help="احصل عليه مجاناً من Google AI Studio"
-    )
+    st.header("⚙️ 1. إعدادات الذكاء الاصطناعي")
+    api_key = st.text_input("مفتاح Google Gemini API", type="password")
     ai_model = st.selectbox(
         "نموذج الذكاء الاصطناعي",
-        ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+        ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"],
         index=0
     )
+
+    st.header("📲 2. إعدادات تليجرام")
+    tg_token = st.text_input("Telegram Bot Token", type="password")
+    tg_chat_id = st.text_input("Telegram Chat ID", value="2136967025")
+
+    st.header("📈 3. إعدادات السوق")
     stocks_input = st.text_area(
         "رموز الأسهم (مفصولة بفاصلة)",
         "COMI, EFID, TMGH, HRHO, SWDY, FWRY"
     )
-    timeframe = st.selectbox("الإطار الزمني للتحليل الفني", ["15 دقيقة", "ساعة", "يومي"])
-    run_btn = st.button("🚀 تشغيل الرادار الآن", use_container_width=True)
+    timeframe = st.selectbox("الإطار الزمني", ["15 دقيقة", "ساعة", "يومي"])
+    auto_loop = st.checkbox("🔄 تشغيل الرادار تلقائياً كل 5 دقائق")
+    run_btn = st.button("🚀 فحص وإرسال لتليجرام الآن", use_container_width=True)
 
-# تحويل الإطار الزمني
 interval_map = {
     "15 دقيقة": Interval.INTERVAL_15_MINUTES,
     "ساعة": Interval.INTERVAL_1_HOUR,
     "يومي": Interval.INTERVAL_1_DAY,
 }
 
-# 2. دالة سحب بيانات الشاشة من TradingView
+# دالة إرسال رسالة على تليجرام
+def send_telegram(token, chat_id, message):
+    if not token or not chat_id:
+        return False, "بيانات تليجرام ناقصة"
+    try:
+        base_tg = "".join(["https://", "api.telegram.org", "/bot"])
+        url = f"{base_tg}{token}/sendMessage"
+        for i in range(0, len(message), 4000):
+            payload = {"chat_id": chat_id, "text": message[i:i+4000]}
+            res = requests.post(url, json=payload, timeout=15)
+            if res.status_code != 200:
+                return False, res.text
+        return True, "تم الإرسال"
+    except Exception as e:
+        return False, str(e)
+
+# دالة سحب بيانات الشاشة من TradingView
 def get_market_data(symbols_list, selected_interval):
     results = []
     clean_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols_list if s.strip()))
@@ -62,20 +85,20 @@ def get_market_data(symbols_list, selected_interval):
 
             results.append({
                 "السهم": sym,
-                "السعر الحالي": f"{price:.2f}" if price is not None else "غير متاح",
-                "حجم التداول (السيولة)": f"{int(volume):,}" if volume is not None else "-",
-                "مؤشر RSI": f"{rsi:.2f}" if rsi is not None else "-",
-                "إشارة الشاشة": signal,
-                "التفصيل الفني": rec,
+                "السعر": f"{price:.2f}" if price is not None else "غير متاح",
+                "السيولة": f"{int(volume):,}" if volume is not None else "-",
+                "RSI": f"{rsi:.2f}" if rsi is not None else "-",
+                "الإشارة": signal,
+                "التفصيل": rec,
             })
         except Exception as e:
             results.append({
                 "السهم": sym,
-                "السعر الحالي": "غير متاح",
-                "حجم التداول (السيولة)": "-",
-                "مؤشر RSI": "-",
-                "إشارة الشاشة": "⚠️ خطأ في الرمز",
-                "التفصيل الفني": str(e),
+                "السعر": "غير متاح",
+                "السيولة": "-",
+                "RSI": "-",
+                "الإشارة": "⚠️ خطأ",
+                "التفصيل": str(e),
             })
 
         if i < len(clean_symbols) - 1:
@@ -83,16 +106,17 @@ def get_market_data(symbols_list, selected_interval):
 
     return pd.DataFrame(results)
 
-# 3. دالة جلب أحدث الأخبار السياسية والاقتصادية
+# دالة جلب أحدث الأخبار السياسية والاقتصادية
 def get_egypt_news():
     queries = ["البورصة المصرية", "الاقتصاد المصري البنك المركزي", "أخبار الشرق الأوسط اقتصاد"]
     seen_titles = set()
     news_items = []
+    base_news = "".join(["https://", "google.com", "/rss/search?q="])
 
     for q in queries:
         try:
             encoded_q = urllib.parse.quote(q)
-            url = f"https://google.com{encoded_q}&hl=ar&gl=EG&ceid=EG:ar"
+            url = f"{base_news}{encoded_q}&hl=ar&gl=EG&ceid=EG:ar"
             feed = feedparser.parse(url)
             for entry in feed.entries[:4]:
                 title = entry.get("title", "").strip()
@@ -105,25 +129,24 @@ def get_egypt_news():
 
     return news_items[:10]
 
-# 4. دالة التحليل الذكي المدمج (Google GenAI SDK)
+# دالة التحليل الذكي المدمج
 def analyze_with_ai(api_key, model_name, df_market, news_list):
     client = genai.Client(api_key=api_key)
-
     market_text = df_market.to_string(index=False) if not df_market.empty else "لا توجد بيانات سوق."
     news_text = "\n".join(f"- {n['title']}" for n in news_list) if news_list else "لم تتوفر أخبار حالياً."
 
     prompt = f"""
 أنت محلل مالي وخبير في البورصة المصرية (EGX).
-لديك البيانات اللحظية التالية لشاشة التداول:
+بيانات الشاشة الآن:
 {market_text}
 
-ولديك أحدث عناوين الأخبار السياسية والاقتصادية الآن:
+أحدث الأخبار السياسية والاقتصادية:
 {news_text}
 
-المطلوب منك في نقاط مختصرة وواضحة وباللغة العربية:
-1. تقييم الوضع السياسي والاقتصادي العام وتأثيره على السوق اليوم (إيجابي / حذر / سلبي).
-2. ترشيح أفضل سهم أو سهمين من الجدول بناءً على توافق إشارة الشاشة ومؤشر RSI والسيولة مع الأخبار (مع استبعاد أي سهم به خطأ).
-3. تحذير واضح إذا كانت هناك أخبار سياسية أو اقتصادية تستدعي الحذر وعدم المخاطرة.
+اكتب تقريراً مختصراً جداً ومباشراً بالعربية (مناسب لرسالة تليجرام) يتضمن:
+1. حالة السوق والسياسة اليوم (إيجابي / حذر / سلبي).
+2. أفضل سهم للشراء أو البيع الآن بناءً على الشاشة والأخبار.
+3. أي تحذير سياسي أو اقتصادي عاجل.
 """
     response = client.models.generate_content(
         model=model_name,
@@ -131,20 +154,16 @@ def analyze_with_ai(api_key, model_name, df_market, news_list):
     )
     return response.text
 
-# 5. عرض النتائج في الواجهة
-if run_btn:
+# تنفيذ الفحص
+def run_radar():
     symbols = stocks_input.split(",")
-
     col1, col2 = st.columns([1.3, 1])
 
     with col1:
         st.subheader("📊 1. رادار الشاشة والسيولة (EGX)")
         with st.spinner("جاري سحب بيانات السوق..."):
             df_stocks = get_market_data(symbols, interval_map[timeframe])
-            if df_stocks.empty:
-                st.warning("الرجاء إدخال رمز سهم واحد على الأقل.")
-            else:
-                st.dataframe(df_stocks, use_container_width=True, hide_index=True)
+            st.dataframe(df_stocks, use_container_width=True, hide_index=True)
 
     with col2:
         st.subheader("📰 2. نبض الأخبار والسياسة")
@@ -152,25 +171,44 @@ if run_btn:
             latest_news = get_egypt_news()
             if latest_news:
                 for item in latest_news:
-                    if item["link"]:
-                        st.markdown(f"- [{item['title']}]({item['link']})")
-                    else:
-                        st.write(f"- {item['title']}")
+                    st.markdown(f"- [{item['title']}]({item['link']})")
             else:
-                st.warning("تعذر جلب الأخبار حالياً، تأكد من الاتصال بالإنترنت.")
+                st.warning("تعذر جلب الأخبار حالياً.")
 
     st.divider()
     st.subheader("🧠 3. القرار المدمج للذكاء الاصطناعي")
+
+    ai_verdict = ""
     if api_key:
         with st.spinner("الذكاء الاصطناعي يربط أرقام الشاشة بالأخبار..."):
             try:
                 ai_verdict = analyze_with_ai(api_key, ai_model, df_stocks, latest_news)
                 st.info(ai_verdict)
-                st.caption("⚠️ تنبيه: هذا التحليل استرشادي وتعليمي فقط ولا يُعد توصية مالية أو دعوة للشراء أو البيع.")
             except Exception as e:
-                st.error(f"حدث خطأ في الاتصال بالذكاء الاصطناعي: {e}")
+                st.error(f"خطأ في الذكاء الاصطناعي: {e}")
     else:
-        st.warning("⚠️ أدخل مفتاح Gemini API في القائمة الجانبية لتفعيل التحليل السياسي والاقتصادي المدمج.")
-else:
-    st.info("👈 اضغط على زر **(تشغيل الرادار الآن)** من القائمة الجانبية لبدء الفحص.")
+        st.warning("⚠️ أدخل مفتاح Gemini API في القائمة الجانبية لتفعيل التحليل.")
 
+    # إرسال التقرير إلى تليجرام
+    if tg_token and tg_chat_id:
+        summary_lines = [f"📡 تقرير رادار البورصة المصرية ({timeframe})\n"]
+        for _, row in df_stocks.iterrows():
+            summary_lines.append(f"• {row['السهم']}: {row['السعر']} ج | {row['الإشارة']} (RSI: {row['RSI']})")
+        if ai_verdict:
+            summary_lines.append(f"\n🧠 تحليل الذكاء الاصطناعي:\n{ai_verdict}")
+        summary_lines.append("\n⚠️ تنبيه: تحليل استرشادي فقط وليس توصية مالية.")
+
+        ok, status = send_telegram(tg_token, tg_chat_id, "\n".join(summary_lines))
+        if ok:
+            st.success("✅ تم إرسال التقرير إلى حسابك على تليجرام!")
+        else:
+            st.error(f"❌ فشل الإرسال لتليجرام: {status}")
+
+if run_btn or auto_loop:
+    run_radar()
+    if auto_loop:
+        st.caption("⏳ الرادار في وضع المراقبة التلقائية... سيعيد الفحص والإرسال بعد 5 دقائق.")
+        time.sleep(300)
+        st.rerun()
+else:
+    st.info("👈 افتح القائمة الجانبية، ضع مفتاح Gemini وبيانات تليجرام ثم اضغط **(فحص وإرسال لتليجرام الآن)**.")
